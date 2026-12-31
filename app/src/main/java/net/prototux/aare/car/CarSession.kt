@@ -326,7 +326,11 @@ class CarSession(
                         0 -> if (video == null) {
                             mainDisplayId = s.mediaSinkService.displayId
                             videoCodec = pickVideoCodec(s.mediaSinkService.videoConfigsList)
-                            video = VideoChannel(s, videoListener(rhd), videoType(videoCodec), allowDropOverflow = quirks?.dropOverflow == true).also { channels += it }
+                            video = VideoChannel(
+                                s, videoListener(rhd), videoType(videoCodec),
+                                allowDropOverflow = quirks?.dropOverflow == true,
+                                minimumAckWindow = if (isHur()) 8 else 0,
+                            ).also { channels += it }
                         }
                         1 -> if (cluster == null) cluster = ClusterDisplay(context, runtime).also { channels += it.open(s, allowDropOverflow = quirks?.dropOverflow == true) }
                     }
@@ -605,6 +609,8 @@ class CarSession(
     private fun densityOf(config: VideoConfiguration, w: Int, h: Int) =
         vehicleOverride?.dpi ?: if (config.density > 0) config.density else defaultDensity(minOf(w, h))
 
+    private fun isHur() = headUnit?.headUnitBuild.equals("HUR", ignoreCase = true)
+
     private fun layoutOf(config: VideoConfiguration, w: Int, h: Int) = ProjectionLayout.of(config, w, h).let { base ->
         val o = vehicleOverride
         if (o?.widthMargin == null && o?.heightMargin == null) base
@@ -642,8 +648,47 @@ class CarSession(
         // the source resolution, including 0x0, visible-pixel and under-declared panels.
         val inputCh = touchSize
         val native = offeredVideo.map(::visibleSize).maxByOrNull { it.first.toLong() * it.second }
-        touch = TouchMapper(inputCh?.first ?: 0, inputCh?.second ?: 0, layout,
-            native?.first ?: layout.visibleWidth, native?.second ?: layout.visibleHeight)
+        if (isHur()) {
+            // HUR reports touch coordinates relative to its cropped viewport.
+            touch = TouchMapper(layout.visibleWidth, layout.visibleHeight, layout)
+        } else {
+            touch = TouchMapper(inputCh?.first ?: 0, inputCh?.second ?: 0, layout,
+                native?.first ?: layout.visibleWidth, native?.second ?: layout.visibleHeight)
+        }
+    }
+
+    /** Extract only Annex B SPS/PPS from a keyframe, leaving the frame itself intact. */
+    private fun avcConfigFromKeyFrame(data: ByteArray, offset: Int, length: Int): ByteArray? {
+        val end = offset + length
+        val starts = ArrayList<Pair<Int, Int>>()
+        var i = offset
+        while (i + 3 < end) {
+            val prefix = when {
+                data[i] != 0.toByte() || data[i + 1] != 0.toByte() -> 0
+                data[i + 2] == 1.toByte() -> 3
+                i + 4 < end && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> 4
+                else -> 0
+            }
+            if (prefix > 0) {
+                starts.add(i to (i + prefix))
+                i += prefix
+            } else {
+                i++
+            }
+        }
+        val config = java.io.ByteArrayOutputStream()
+        var hasSps = false
+        var hasPps = false
+        starts.forEachIndexed { index, (start, header) ->
+            val type = data[header].toInt() and 0x1f
+            if (type == 7 || type == 8) {
+                val nalEnd = starts.getOrNull(index + 1)?.first ?: end
+                config.write(data, start, nalEnd - start)
+                hasSps = hasSps || type == 7
+                hasPps = hasPps || type == 8
+            }
+        }
+        return if (hasSps && hasPps) config.toByteArray() else null
     }
 
     private fun startProjection(config: VideoConfiguration, rightHandDrive: Boolean) {
@@ -667,11 +712,13 @@ class CarSession(
         lateinit var enc: VideoEncoder
         enc = VideoEncoder(w, h, fps, kind = videoCodec, constantBitrate = settings.constantBitrateVideo, sink = object : VideoEncoder.Sink {
             private var frames = 0
+            private var codecConfigSent = false
             // Per stream: a restart (new config, encoder error) starts again from the full bitrate.
             private val abr = BitrateController(VideoEncoder.defaultBitrate(w, h, fps)) { encoder?.setBitrate(it) }
             override fun onCodecConfig(data: ByteArray, offset: Int, length: Int) {
                 Log.i(TAG, "codec config: $length bytes")
                 ch.sendCodecConfig(data, offset, length)
+                codecConfigSent = true
             }
             override fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyFrame: Boolean) {
                 frames++
@@ -679,6 +726,11 @@ class CarSession(
                 if (frames == 1 || keyFrame && frames < 100 || frames % 600 == 0) {
                     // In the verbose log: whether frames flow, and whether the car had given focus (a black screen).
                     net.prototux.aare.SessionAapLog.i("video frame $frames (${if (keyFrame) "key, " else ""}$length bytes), focused=${ch.focused}, dropped=${ch.droppedFrames}")
+                }
+                if (isHur() && !codecConfigSent && keyFrame && videoCodec == VideoCodecKind.H264) {
+                    avcConfigFromKeyFrame(data, offset, length)?.let {
+                        onCodecConfig(it, 0, it.size)
+                    }
                 }
                 ch.sendFrame(data, offset, length, ptsUs, keyFrame) { encoder?.recycle(it) }
                 abr.onFrame(ch)
