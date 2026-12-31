@@ -341,6 +341,8 @@ class VideoChannel(
      * its Config (vehicles.json `startVideoOnFocus`). Off by default.
      */
     private val startOnFocus: Boolean = false,
+    /** Minimum ACK window for head units that wait for several frames before acknowledging. */
+    private val minimumAckWindow: Int = 0,
 ) : MediaSinkChannel(service, "video", codec) {
 
     interface Listener {
@@ -661,7 +663,7 @@ class VideoChannel(
     }
 
     private fun pump() {
-        while (pending.isNotEmpty() && canSend()) {
+        while (pending.isNotEmpty() && (canSend() || unacked.get() < minimumAckWindow)) {
             val p = pending.removeFirst()
             val t = System.nanoTime()
             if (ackless) sentAt.clear() else sentAt.addLast(t)

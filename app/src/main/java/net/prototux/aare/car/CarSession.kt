@@ -362,7 +362,9 @@ class CarSession(
                             mainDisplayId = s.mediaSinkService.displayId
                             videoCodec = pickVideoCodec(s.mediaSinkService.videoConfigsList)
                             video = VideoChannel(s, videoListener(rhd), videoType(videoCodec), allowDropOverflow = quirks?.dropOverflow == true,
-                                startOnFocus = quirks?.startVideoOnFocus == true).also { channels += it }
+                                startOnFocus = quirks?.startVideoOnFocus == true,
+                                minimumAckWindow = if (isHur()) 8 else 0,
+                            ).also { channels += it }
                         }
                         1 -> if (cluster == null) cluster = ClusterDisplay(context, runtime).also { channels += it.open(s, allowDropOverflow = quirks?.dropOverflow == true) }
                     }
@@ -805,6 +807,8 @@ class CarSession(
         runtime.headUnitChrome = chrome
     }
 
+    private fun isHur() = headUnit?.headUnitBuild.equals("HUR", ignoreCase = true)
+
     /** Lays the car UI out in the frame: its size and density, and where touches land. */
     private fun showLayout(layout: ProjectionLayout, dpi: Int, rightHandDrive: Boolean) {
         runtime.densityDpi = dpi
@@ -820,8 +824,13 @@ class CarSession(
         // the source resolution, including 0x0, visible-pixel and under-declared panels.
         val inputCh = touchSize
         val native = offeredVideo.map(::visibleSize).maxByOrNull { it.first.toLong() * it.second }
-        touch = TouchMapper(inputCh?.first ?: 0, inputCh?.second ?: 0, layout,
-            native?.first ?: layout.visibleWidth, native?.second ?: layout.visibleHeight, calibration = touchCalibration)
+        touch = if (isHur()) {
+            // HUR reports touch coordinates relative to its cropped viewport.
+            TouchMapper(layout.visibleWidth, layout.visibleHeight, layout, calibration = touchCalibration)
+        } else {
+            TouchMapper(inputCh?.first ?: 0, inputCh?.second ?: 0, layout,
+                native?.first ?: layout.visibleWidth, native?.second ?: layout.visibleHeight, calibration = touchCalibration)
+        }
         // The calibration tool works on the frame with the car's own area (a run in progress ends).
         videoConfig?.let { c -> calibration.onProjection(CalibrationController.Projection(layout.width, layout.height, carLayoutOf(c, layout.width, layout.height), touchCalibration)) }
     }
